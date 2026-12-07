@@ -1,0 +1,46 @@
+{
+  "kiln_id": "LINE_FLOAT_01",
+  "aborts": [
+    {
+      "tombstone_seq": 201,
+      "slot_id": "SLOT-A-0102",
+      "kiln_id": "LINE_FLOAT_01",
+      "zone": "A",
+      "reason_code": "SHATTER_THERMAL_SHOCK",
+      "cullet_tonnage": "188.000",
+      "abort_utc": "2026-12-06T05:15:00Z",
+      "operator_id": "OP_ZHANG_04"
+    },
+    {
+      "tombstone_seq": 202,
+      "slot_id": "SLOT-B-0103",
+      "kiln_id": "LINE_FLOAT_01",
+      "zone": "B",
+      "reason_code": "ROLLER_JAM_EDGE_CRACK",
+      "cullet_tonnage": "210.250",
+      "abort_utc": "2026-12-06T09:10:00Z",
+      "operator_id": "OP_LI_11"
+    }
+  ],
+  "late_stale_replay_deltas": [
+    {
+      "seq": 99,
+      "slot_id": "SLOT-A-0102",
+      "kiln_id": "LINE_FLOAT_01",
+      "zone": "A",
+      "thickness_mm": 6.0,
+      "width_mm": 3300,
+      "ramp_c_per_min": 4.1,
+      "target_temp_c": 584.0,
+      "tonnage": "188.000",
+      "window_start": "2026-12-06T04:00:00Z",
+      "window_end": "2026-12-06T08:00:00Z",
+      "exposure_rank": 3,
+      "thermal_profile": [584.0, 566.0, 545.0, 520.0],
+      "sensor_series": [4.9, 5.0, 4.8],
+      "residual_stress_mpa": 4.7,
+      "edge_bow_mm": 0.31,
+      "op": "UPSERT"
+    }
+  ]
+}

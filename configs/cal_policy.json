@@ -1,0 +1,25 @@
+{
+  "policy_version": "2026.12.1",
+  "rrf_k": 60,
+  "lexical_weight": 0.55,
+  "thermal_vector_weight": 0.45,
+  "ips_propensity_clip_min": 0.12,
+  "ips_position_decay": 0.82,
+  "calibration": {
+    "temperature": 1.38,
+    "ood_free_energy_threshold": -1.15,
+    "ood_mahalanobis_threshold": 4.25,
+    "zone_locked_stats": {
+      "A": {"mean_stress": 4.8, "std_stress": 1.15, "mean_bow": 0.32, "std_bow": 0.11},
+      "B": {"mean_stress": 3.4, "std_stress": 0.92, "mean_bow": 0.24, "std_bow": 0.08},
+      "C": {"mean_stress": 2.9, "std_stress": 0.85, "mean_bow": 0.19, "std_bow": 0.07},
+      "F": {"mean_stress": 1.8, "std_stress": 0.64, "mean_bow": 0.14, "std_bow": 0.05}
+    }
+  },
+  "abort_reasons": [
+    "SHATTER_THERMAL_SHOCK",
+    "ROLLER_JAM_EDGE_CRACK",
+    "CULLET_DROP_BLOCK",
+    "TIN_BATH_DRAW_BREAK"
+  ]
+}

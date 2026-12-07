@@ -1,0 +1,20 @@
+services:
+  anneal-kiln-index:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: anneal-kiln-index
+    ports:
+      - "19205:8000"
+    environment:
+      AKI_HOST: "0.0.0.0"
+      AKI_PORT: "8000"
+      AKI_DB_PATH: "/app/data/anneal_kiln.sqlite3"
+      AKI_CONFIG_DIR: "/app/configs"
+      AKI_JOURNAL_DIR: "/app/data/journals"
+    volumes:
+      - aki_index_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  aki_index_data:

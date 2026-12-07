@@ -1,0 +1,30 @@
+{
+  "kiln_id": "LINE_FLOAT_01",
+  "boundary_probe_timestamps": [
+    "2026-12-06T04:00:00Z",
+    "2026-12-06T08:00:00Z",
+    "2026-12-06T12:00:00Z"
+  ],
+  "extreme_logit_vectors": [
+    [520.0, 495.0, -480.0, 12.0],
+    [-610.0, -612.0, -605.0, -640.0]
+  ],
+  "ood_glass_query": {
+    "kiln_id": "LINE_FLOAT_01",
+    "zone": "A",
+    "thickness_mm": 34.0,
+    "width_mm": 4900,
+    "ramp_c_per_min": 28.5,
+    "desired_thermal_profile": [650.0, 620.0, 590.0, 560.0],
+    "top_k": 3
+  },
+  "empty_pool_query": {
+    "kiln_id": "LINE_FLOAT_01",
+    "zone": "F",
+    "thickness_mm": 19.0,
+    "width_mm": 4100,
+    "ramp_c_per_min": 4.0,
+    "desired_thermal_profile": [210.0, 180.0, 150.0, 120.0],
+    "top_k": 5
+  }
+}

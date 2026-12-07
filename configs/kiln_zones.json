@@ -1,0 +1,53 @@
+{
+  "policy_version": "2026.12.1",
+  "kiln_lines": ["LINE_FLOAT_01", "LINE_FLOAT_02", "LINE_ULTRA_CLEAR_03"],
+  "zones": {
+    "A": {
+      "label": "A_STRESS_RELIEF",
+      "temp_min_c": 540.0,
+      "temp_max_c": 610.0,
+      "max_ramp_c_per_min": 6.5,
+      "capacity_share_bp": 3000
+    },
+    "B": {
+      "label": "B_CONTROLLED_COOL",
+      "temp_min_c": 460.0,
+      "temp_max_c": 540.0,
+      "max_ramp_c_per_min": 5.2,
+      "capacity_share_bp": 3500
+    },
+    "C": {
+      "label": "C_TRANSITION_END",
+      "temp_min_c": 340.0,
+      "temp_max_c": 460.0,
+      "max_ramp_c_per_min": 8.0,
+      "capacity_share_bp": 2000
+    },
+    "F": {
+      "label": "F_FINAL_AMBIENT",
+      "temp_min_c": 65.0,
+      "temp_max_c": 340.0,
+      "max_ramp_c_per_min": 12.0,
+      "capacity_share_bp": 1500
+    }
+  },
+  "thickness_bands_mm": [
+    {"band_id": "THK_ULTRA_THIN", "start_mm": 1.1, "end_mm": 3.0},
+    {"band_id": "THK_ARCH_STD", "start_mm": 3.0, "end_mm": 6.0},
+    {"band_id": "THK_HEAVY_FLOAT", "start_mm": 6.0, "end_mm": 12.0},
+    {"band_id": "THK_PLATE_MAX", "start_mm": 12.0, "end_mm": 22.0}
+  ],
+  "width_bands_mm": [
+    {"band_id": "WID_NARROW", "start_mm": 1600, "end_mm": 2440},
+    {"band_id": "WID_STANDARD", "start_mm": 2440, "end_mm": 3300},
+    {"band_id": "WID_JUMBO", "start_mm": 3300, "end_mm": 4200}
+  ],
+  "supported_envelope": {
+    "min_thickness_mm": 1.1,
+    "max_thickness_mm": 22.0,
+    "min_width_mm": 1600,
+    "max_width_mm": 4200,
+    "min_ramp_c_per_min": 0.4,
+    "max_ramp_c_per_min": 12.0
+  }
+}
