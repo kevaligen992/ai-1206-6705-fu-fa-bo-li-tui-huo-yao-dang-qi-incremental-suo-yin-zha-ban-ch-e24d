@@ -125,6 +125,7 @@ def persist_and_export_journal(
     epoch_id: str,
     config_hash: str,
     export_path: Optional[str | Path] = None,
+    extra_sections: Optional[Dict[str, Any]] = None,
 ) -> JournalExportResult:
     """Save vouchers into WAL archive and optionally write atomic JSON bundle."""
     if store is not None:
@@ -161,6 +162,9 @@ def persist_and_export_journal(
         "voucher_count": len(vouchers),
         "vouchers": [v.to_dict() for v in vouchers],
     }
+    if extra_sections:
+        for section_key, section_value in extra_sections.items():
+            payload[section_key] = section_value
     try:
         written = atomic_write_json(export_path, payload)
         return JournalExportResult(

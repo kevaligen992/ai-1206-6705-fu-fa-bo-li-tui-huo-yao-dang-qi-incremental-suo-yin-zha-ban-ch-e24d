@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlparse
 
 from anneal_kiln_index.anneal_cal_rank import AnnealCalRankService
 from anneal_kiln_index.anneal_journal import AnnealJournalService
+from anneal_kiln_index.candidate_credential import CandidateCredentialService
 from anneal_kiln_index.core import (
     EpochCacheRegistry,
     InvalidPayloadError,
@@ -33,8 +34,15 @@ ROUTE_MANIFEST = [
     {"method": "POST", "path": "/api/lehr/abort", "description": "Record shatter/roller-jam tombstone abort"},
     {"method": "POST", "path": "/api/lehr/epoch/switch", "description": "Atomic WAL epoch pointer switch"},
     {"method": "POST", "path": "/api/lehr/epoch/rollback", "description": "Atomic WAL shatter-abort rollback"},
-    {"method": "POST", "path": "/api/lehr/search", "description": "Multi-path RRF+IPS seek and calibrated rank"},
-    {"method": "GET", "path": "/api/lehr/journal", "description": "Fetch config-hash-bound voucher journal"},
+    {"method": "POST", "path": "/api/lehr/search", "description": "Multi-path RRF+IPS seek and calibrated rank; with query_order_id issues an idempotent candidate credential"},
+    {"method": "POST", "path": "/api/lehr/credential", "description": "Issue (or idempotently replay) a candidate credential for a query order"},
+    {"method": "POST", "path": "/api/lehr/credential/issue", "description": "Alias of POST /api/lehr/credential"},
+    {"method": "POST", "path": "/api/lehr/credential/adjudicate", "description": "Adjudicate credential reuse scope and persist the ruling basis in the ledger"},
+    {"method": "GET", "path": "/api/lehr/credential", "description": "Query candidate credentials and adjudication basis from the ledger"},
+    {"method": "POST", "path": "/api/lehr/candidate-voucher", "description": "Alias for POST /api/lehr/credential (candidate voucher naming)"},
+    {"method": "POST", "path": "/api/lehr/candidate-voucher/adjudicate", "description": "Alias for POST /api/lehr/credential/adjudicate"},
+    {"method": "GET", "path": "/api/lehr/candidate-voucher", "description": "Alias for GET /api/lehr/credential"},
+    {"method": "GET", "path": "/api/lehr/journal", "description": "Fetch config-hash-bound voucher journal and candidate credential ledger"},
 ]
 
 
@@ -91,6 +99,17 @@ class AnnealKilnApp:
             zone_policy=self.zone_policy,
             cal_policy=self.cal_policy,
         )
+        self.credential_service = CandidateCredentialService(
+            store=self.store,
+            epoch_ctl=self.epoch_ctl,
+            segment_service=self.segment_service,
+            seek_service=self.seek_service,
+            rank_service=self.rank_service,
+            tombstone_service=self.tombstone_service,
+        )
+        # Naming aliases for callers that use the "candidate voucher" vocabulary.
+        self.candidate_credential_service = self.credential_service
+        self.candidate_voucher_service = self.credential_service
 
     def close(self) -> None:
         self.store.close()
@@ -128,6 +147,22 @@ class AnnealKilnApp:
                 return 200, self._handle_epoch_rollback(payload)
             if upper_method == "POST" and path == "/api/lehr/search":
                 return 200, self._handle_search(payload)
+            if upper_method == "POST" and path in (
+                "/api/lehr/credential",
+                "/api/lehr/credential/issue",
+                "/api/lehr/candidate-voucher",
+            ):
+                return 200, self._handle_credential_issue(payload)
+            if upper_method == "POST" and path in (
+                "/api/lehr/credential/adjudicate",
+                "/api/lehr/candidate-voucher/adjudicate",
+            ):
+                return 200, self._handle_credential_adjudicate(payload)
+            if upper_method == "GET" and path in (
+                "/api/lehr/credential",
+                "/api/lehr/candidate-voucher",
+            ):
+                return 200, self._handle_credential_query(query_params)
             if upper_method == "GET" and path == "/api/lehr/journal":
                 kiln_id = query_params.get("kiln_id", ["LINE_FLOAT_01"])[0]
                 export_flag = query_params.get("export", ["false"])[0].lower() == "true"
@@ -210,7 +245,9 @@ class AnnealKilnApp:
         )
         return result.to_dict()
 
-    def _handle_search(self, payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    def _parse_search_request(
+        self, payload: Optional[Dict[str, Any]]
+    ) -> Tuple[str, KilnSeekQuery, bool]:
         data = self._require_dict(payload)
         kiln_id = str(data.get("kiln_id", "")).strip()
         zone = str(data.get("zone", "")).strip().upper()
@@ -234,15 +271,15 @@ class AnnealKilnApp:
             top_k=int(data.get("top_k", 5)),
             lexical_scale=float(data.get("lexical_scale", 1.0)),
         )
-        snapshot = self.epoch_ctl.compile_active_snapshot(kiln_id)
-        fence = self.tombstone_service.load_fence(kiln_id)
-        seek_resp = self.seek_service.seek(
-            snapshot=snapshot,
-            query=query,
-            fence=fence,
-            strict_band_only=bool(data.get("strict_band_only", False)),
-        )
-        rank_report = self.rank_service.rank_seek_candidates(seek_resp.candidates)
+        strict_band_only = bool(data.get("strict_band_only", False))
+        return kiln_id, query, strict_band_only
+
+    def _compose_search_body(
+        self,
+        query: KilnSeekQuery,
+        seek_resp: Any,
+        rank_report: Any,
+    ) -> Dict[str, Any]:
         ood_probe = self.rank_service.check_ood_logits(
             logits=[2.8, 1.1, 0.2, -0.8],
             thickness_mm=query.thickness_mm,
@@ -253,6 +290,136 @@ class AnnealKilnApp:
             "seek": seek_resp.to_dict(),
             "calibration_rank": rank_report.to_dict(),
             "query_envelope_check": ood_probe,
+        }
+
+    def _issue_search_credential(
+        self,
+        kiln_id: str,
+        query: KilnSeekQuery,
+        strict_band_only: bool,
+        query_order_id: str,
+        operator_id: str = "SCHEDULER_SYS",
+    ) -> Dict[str, Any]:
+        outcome = self.credential_service.issue_or_get(
+            kiln_id=kiln_id,
+            query=query,
+            query_order_id=query_order_id,
+            strict_band_only=strict_band_only,
+            operator_id=operator_id,
+        )
+        # A replay still returns a live search body; a fresh issuance returns the exact
+        # pipeline execution whose candidates/scores were frozen into the credential.
+        pipeline = outcome.execution or self.credential_service.execute_search(
+            kiln_id, query, strict_band_only
+        )
+        body = self._compose_search_body(query, pipeline.seek_response, pipeline.rank_report)
+        credential_dict = outcome.credential.to_dict()
+        credential_dict["replayed"] = outcome.replayed
+        body["credential"] = credential_dict
+        # Alias key for callers using the candidate-voucher vocabulary.
+        body["candidate_voucher"] = credential_dict
+        return body
+
+    def _handle_search(self, payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        data = self._require_dict(payload)
+        kiln_id, query, strict_band_only = self._parse_search_request(data)
+
+        query_order_id = data.get("query_order_id")
+        if query_order_id is not None and str(query_order_id).strip():
+            return self._issue_search_credential(
+                kiln_id=kiln_id,
+                query=query,
+                strict_band_only=strict_band_only,
+                query_order_id=str(query_order_id).strip(),
+                operator_id=str(data.get("operator_id", "SCHEDULER_SYS")),
+            )
+
+        snapshot = self.epoch_ctl.compile_active_snapshot(kiln_id)
+        fence = self.tombstone_service.load_fence(kiln_id)
+        seek_resp = self.seek_service.seek(
+            snapshot=snapshot,
+            query=query,
+            fence=fence,
+            strict_band_only=strict_band_only,
+        )
+        rank_report = self.rank_service.rank_seek_candidates(seek_resp.candidates)
+        return self._compose_search_body(query, seek_resp, rank_report)
+
+    def _handle_credential_issue(self, payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        data = self._require_dict(payload)
+        kiln_id, query, strict_band_only = self._parse_search_request(data)
+        query_order_id = str(data.get("query_order_id", "")).strip()
+        if not query_order_id:
+            raise InvalidPayloadError(
+                "query_order_id is required to issue a candidate credential",
+                "ERR_MISSING_QUERY_ORDER_ID",
+            )
+        return self._issue_search_credential(
+            kiln_id=kiln_id,
+            query=query,
+            strict_band_only=strict_band_only,
+            query_order_id=query_order_id,
+            operator_id=str(data.get("operator_id", "SCHEDULER_SYS")),
+        )
+
+    def _handle_credential_adjudicate(self, payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        data = self._require_dict(payload)
+        kiln_id = str(data.get("kiln_id", "")).strip()
+        if not kiln_id:
+            raise InvalidPayloadError("Missing kiln_id", "ERR_MISSING_KILN_ID")
+        credential_id = data.get("credential_id")
+        query_order_id = data.get("query_order_id")
+        credential_id = str(credential_id).strip() if credential_id else None
+        query_order_id = str(query_order_id).strip() if query_order_id else None
+        if not credential_id and not query_order_id:
+            raise InvalidPayloadError(
+                "credential_id or query_order_id is required",
+                "ERR_MISSING_CREDENTIAL_REF",
+            )
+        adjudication = self.credential_service.adjudicate(
+            kiln_id=kiln_id,
+            credential_id=credential_id,
+            query_order_id=query_order_id,
+        )
+        credential = self.credential_service.get_credential(
+            kiln_id, credential_id=credential_id, query_order_id=query_order_id
+        )
+        return {
+            "credential": credential.to_dict(),
+            "adjudication": adjudication.to_dict(),
+        }
+
+    def _handle_credential_query(self, query_params: Dict[str, list[str]]) -> Dict[str, Any]:
+        kiln_id = query_params.get("kiln_id", ["LINE_FLOAT_01"])[0]
+        credential_id = query_params.get("credential_id", [None])[0]
+        query_order_id = query_params.get("query_order_id", [None])[0]
+        if credential_id:
+            credential_id = str(credential_id).strip() or None
+        if query_order_id:
+            query_order_id = str(query_order_id).strip() or None
+        if credential_id or query_order_id:
+            return self.credential_service.get_credential_detail(
+                kiln_id,
+                credential_id=credential_id,
+                query_order_id=query_order_id,
+            )
+        credentials = self.credential_service.list_credentials(kiln_id)
+        adjudications = self.credential_service.list_adjudications(kiln_id)
+        latest_verdict_by_cred: Dict[str, str] = {}
+        for adj in adjudications:
+            latest_verdict_by_cred[adj.credential_id] = adj.verdict
+        return {
+            "kiln_id": kiln_id,
+            "credential_count": len(credentials),
+            "adjudication_count": len(adjudications),
+            "credentials": [
+                {
+                    **c.to_dict(),
+                    "latest_verdict": latest_verdict_by_cred.get(c.credential_id),
+                }
+                for c in credentials
+            ],
+            "adjudications": [a.to_dict() for a in adjudications],
         }
 
     def _handle_journal(self, kiln_id: str, export_json: bool = False) -> Dict[str, Any]:

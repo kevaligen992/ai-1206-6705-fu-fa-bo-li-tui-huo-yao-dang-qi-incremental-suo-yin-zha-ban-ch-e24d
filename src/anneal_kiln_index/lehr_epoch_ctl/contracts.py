@@ -5,6 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, Tuple
 
+from anneal_kiln_index.lehr_zone_seg.contracts import ZoneSegmentSnapshot
+from anneal_kiln_index.ribbon_delta_in.contracts import RibbonSlotEvent
+from anneal_kiln_index.shatter_tombstone.contracts import RevocationFence
+
 
 @dataclass(frozen=True)
 class EpochPointerState:
@@ -59,3 +63,17 @@ class StageDagReport:
     acyclic: bool
     topological_order: Tuple[str, ...] = field(default_factory=tuple)
     sccs: Tuple[Tuple[str, ...], ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True)
+class ActiveScheduleView:
+    """One consistent schedule view: pinned pointer, hydrated slots, effective fence, snapshot.
+
+    Every downstream candidate credential that consumes this bundle derives both its candidate
+    set and its calibration scores from this single version, never from a mix of reads.
+    """
+
+    pointer: EpochPointerState
+    slots: Tuple[RibbonSlotEvent, ...]
+    fence: RevocationFence
+    snapshot: ZoneSegmentSnapshot

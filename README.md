@@ -13,6 +13,7 @@
 - `anneal_cal_rank`：平移稳定 `LogSumExp`/`Softmax` 概率校准、Helmholtz 自由能 OOD 拒识及动态 Padding 批不变性评分。
 - `lehr_epoch_ctl`：基于 SQLite WAL `BEGIN IMMEDIATE` 乐观版本锁执行原子世代切换/回滚、非递归 Tarjan SCC 依赖环校验及跨模块 `config_hash` 缓存失效传播。
 - `anneal_journal`：记录 `EPOCH_VIEW` 与 `SHATTER_ROLLBACK` 凭证台账，支持临时文件替换方式的原子 JSON 导出。
+- `candidate_credential`：为现有 `kiln_slot_seek` 检索追加排产可引用的**候选凭证**（`query_order_id` 查询单幂等开证），冻结同一版排产 `(epoch_id, epoch_version, config_hash)` 下的候选与 RRF/校准分；提交事务内复核世代指针与生效墓碑围栏，并发撤排/切换/回滚撞检索时整体重算重试；系统裁定 `REUSABLE_AS_IS` / `REUSABLE_RECALIBRATED` / `PARTIALLY_REUSABLE` / `NOT_REUSABLE` / `VERSION_SUPERSEDED` 五种复用范围并持久化裁定依据，台账与 HTTP 均可查询。
 
 ## 快速运行
 
@@ -34,4 +35,16 @@ PYTHONPATH=src python3 -m anneal_kiln_index.server --host 0.0.0.0 --port 8000
 docker compose up --build
 ```
 
-主要接口：`GET /healthz`、`GET /routes`、`POST /api/lehr/delta`、`POST /api/lehr/abort`、`POST /api/lehr/epoch/switch`、`POST /api/lehr/epoch/rollback`、`POST /api/lehr/search`、`GET /api/lehr/journal`。
+主要接口：`GET /healthz`、`GET /routes`、`POST /api/lehr/delta`、`POST /api/lehr/abort`、`POST /api/lehr/epoch/switch`、`POST /api/lehr/epoch/rollback`、`POST /api/lehr/search`（请求体带 `query_order_id` 时幂等开具候选凭证，响应含 `credential`）、`POST /api/lehr/credential`（与 `/api/lehr/credential/issue` 同义，独立开证）、`POST /api/lehr/credential/adjudicate`（裁定凭证复用范围并落台账）、`GET /api/lehr/credential`（按 `credential_id`/`query_order_id` 查凭证与裁定依据，不带标识则列全部）、`GET /api/lehr/journal`（台账视图同时包含 `candidate_credentials` 与 `credential_adjudications`，`export=true` 时原子 JSON 导出含这两节及 `CANDIDATE_CREDENTIAL`/`CREDENTIAL_ADJUDICATION` 凭证行）。
+
+### 候选凭证与裁定（排产引用）
+
+排产端在临近截止的一次检索中携带稳定的查询单号 `query_order_id`：
+
+```bash
+PYTHONPATH=src python3 -m anneal_kiln_index.cli search --json '{"kiln_id":"LINE_FLOAT_01","zone":"B","thickness_mm":5.0,"width_mm":2440,"ramp_c_per_min":3.5,"desired_thermal_profile":[510.0,495.0,480.0,466.0],"top_k":5,"query_order_id":"QO-SHIFT-A-B-001"}'
+```
+
+- 同一 `(kiln_id, query_order_id)` 重试只返回同一张凭证（`credential.replayed=true`），不会重复开证；同单号携带不同查询参数返回 `ERR_QUERY_ORDER_CONFLICT` (409)。
+- 凭证候选与校准分来自同一次 `compile → seek → calibrate` 执行，并绑定完整版本元组；落库事务在 `BEGIN IMMEDIATE` 内复核指针版本与墓碑围栏，撞上并发撤排/切换/回滚会以最新一致状态整体重算（最多 6 次），已生效撤排档期不可能进入凭证候选。
+- 后续撤排或世代变更后调用 `POST /api/lehr/credential/adjudicate`，裁定结果含被剔除候选、逐槽 RRF/校准分漂移对账与 `usable_candidates`（漂移时给出 `RECOMPUTED_CURRENT_POOL` 有效分）；每次裁定都写入 `credential_adjudications` 表与台账凭证，可经 `GET /api/lehr/credential` 或 `GET /api/lehr/journal` 审计。

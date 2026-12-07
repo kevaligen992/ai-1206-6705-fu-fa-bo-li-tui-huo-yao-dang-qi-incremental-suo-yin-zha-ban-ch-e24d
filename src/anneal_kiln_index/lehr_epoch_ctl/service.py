@@ -12,7 +12,7 @@ from anneal_kiln_index.lehr_zone_seg.contracts import ZoneSegmentSnapshot
 from anneal_kiln_index.lehr_zone_seg.service import LehrZoneSegmentService
 from anneal_kiln_index.shatter_tombstone.service import ShatterTombstoneService
 
-from .contracts import EpochPointerState, EpochTransitionResult, StageDagReport
+from .contracts import ActiveScheduleView, EpochPointerState, EpochTransitionResult, StageDagReport
 from .epoch_fsm import (
     DEFAULT_STAGE_EDGES,
     compute_epoch_config_hash,
@@ -95,17 +95,22 @@ class LehrEpochControlService:
         self._journal_service.invalidate_cache(new_epoch_id, new_config_hash)
         return evicted
 
-    def compile_active_snapshot(self, kiln_id: str) -> ZoneSegmentSnapshot:
+    def compile_active_view(self, kiln_id: str) -> ActiveScheduleView:
+        """Compile one consistent ``(pointer, slots, fence, snapshot)`` schedule view."""
         pointer = self.get_or_init_pointer(kiln_id)
-        slots = hydrate_slots_from_wal(self._store, kiln_id)
+        slots = tuple(hydrate_slots_from_wal(self._store, kiln_id))
         fence = self._tombstone_service.load_fence(kiln_id)
-        return self._segment_service.compile_segment(
+        snapshot = self._segment_service.compile_segment(
             kiln_id=kiln_id,
             epoch_id=pointer.active_epoch_id,
             config_hash=pointer.config_hash,
             slots=slots,
             fence=fence,
         )
+        return ActiveScheduleView(pointer=pointer, slots=slots, fence=fence, snapshot=snapshot)
+
+    def compile_active_snapshot(self, kiln_id: str) -> ZoneSegmentSnapshot:
+        return self.compile_active_view(kiln_id).snapshot
 
     def switch_epoch(
         self,

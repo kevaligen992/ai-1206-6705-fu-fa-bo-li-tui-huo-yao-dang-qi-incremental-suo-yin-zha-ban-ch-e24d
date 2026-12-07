@@ -21,8 +21,9 @@ DEFAULT_STAGE_EDGES: Dict[str, Tuple[str, ...]] = {
     "ribbon_delta_in": ("shatter_tombstone", "lehr_zone_seg"),
     "shatter_tombstone": ("lehr_zone_seg", "kiln_slot_seek", "anneal_journal"),
     "lehr_zone_seg": ("kiln_slot_seek", "anneal_journal"),
-    "kiln_slot_seek": ("anneal_cal_rank",),
-    "anneal_cal_rank": ("anneal_journal",),
+    "kiln_slot_seek": ("anneal_cal_rank", "candidate_credential"),
+    "anneal_cal_rank": ("anneal_journal", "candidate_credential"),
+    "candidate_credential": ("anneal_journal",),
     "anneal_journal": (),
 }
 

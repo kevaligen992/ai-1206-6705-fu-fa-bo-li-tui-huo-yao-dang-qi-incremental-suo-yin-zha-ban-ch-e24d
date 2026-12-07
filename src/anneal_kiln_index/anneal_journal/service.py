@@ -8,6 +8,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from anneal_kiln_index.core import EpochCacheRegistry, LehrWalStore, compute_config_hash
+from anneal_kiln_index.candidate_credential.contracts import (
+    CandidateCredential,
+    CredentialAdjudication,
+)
 from anneal_kiln_index.lehr_zone_seg.contracts import ZoneSegmentSnapshot
 from anneal_kiln_index.shatter_tombstone.contracts import RevocationFence, TombstoneLedgerSummary
 
@@ -133,20 +137,47 @@ class AnnealJournalService:
             upstream_digest=upstream_digest,
         )
         if cached is not None:
-            return {**cached, "cache_hit": True}
-
+            view = {**cached, "cache_hit": True}
+        else:
+            vouchers = self.list_vouchers(kiln_id)
+            view = {
+                "kiln_id": kiln_id,
+                "epoch_id": epoch_id,
+                "config_hash": config_hash,
+                "voucher_count": len(vouchers),
+                "vouchers": [v.to_dict() for v in vouchers],
+                "cache_hit": False,
+            }
+            self._cache.put(self.CACHE_NAMESPACE, epoch_id, config_hash, upstream_digest, view)
+            self._cached_views[kiln_id] = view
+        # Ledger contents grow within an epoch (candidate credentials and adjudications are
+        # appended after the view may first have been cached), so refresh the dynamic sections
+        # on every read while keeping the config-hash cache-hit semantics.
         vouchers = self.list_vouchers(kiln_id)
-        view = {
-            "kiln_id": kiln_id,
-            "epoch_id": epoch_id,
-            "config_hash": config_hash,
-            "voucher_count": len(vouchers),
-            "vouchers": [v.to_dict() for v in vouchers],
-            "cache_hit": False,
-        }
-        self._cache.put(self.CACHE_NAMESPACE, epoch_id, config_hash, upstream_digest, view)
-        self._cached_views[kiln_id] = view
+        view["voucher_count"] = len(vouchers)
+        view["vouchers"] = [v.to_dict() for v in vouchers]
+        view["candidate_credentials"] = [c.to_dict() for c in self.list_candidate_credentials(kiln_id)]
+        view["credential_adjudications"] = [
+            a.to_dict() for a in self.list_credential_adjudications(kiln_id)
+        ]
+        view["candidate_credential_count"] = len(view["candidate_credentials"])
+        view["credential_adjudication_count"] = len(view["credential_adjudications"])
         return view
+
+    def list_candidate_credentials(self, kiln_id: str) -> List[CandidateCredential]:
+        """Read candidate credentials recorded in the ledger (empty in memory-only mode)."""
+        if self._store is None:
+            return []
+        return [CandidateCredential.from_row(row) for row in self._store.list_candidate_credentials(kiln_id)]
+
+    def list_credential_adjudications(self, kiln_id: str) -> List[CredentialAdjudication]:
+        """Read credential adjudication basis records from the ledger."""
+        if self._store is None:
+            return []
+        return [
+            CredentialAdjudication.from_row(row)
+            for row in self._store.list_credential_adjudications(kiln_id)
+        ]
 
     def list_vouchers(self, kiln_id: str) -> List[AnnealVoucher]:
         if self._store is None:
@@ -179,6 +210,12 @@ class AnnealJournalService:
         export_path: str | Path,
     ) -> JournalExportResult:
         vouchers = self.list_vouchers(kiln_id)
+        credential_sections = {
+            "candidate_credentials": [c.to_dict() for c in self.list_candidate_credentials(kiln_id)],
+            "credential_adjudications": [
+                a.to_dict() for a in self.list_credential_adjudications(kiln_id)
+            ],
+        }
         return persist_and_export_journal(
             store=None,
             vouchers=vouchers,
@@ -186,4 +223,5 @@ class AnnealJournalService:
             epoch_id=epoch_id,
             config_hash=config_hash,
             export_path=export_path,
+            extra_sections=credential_sections,
         )

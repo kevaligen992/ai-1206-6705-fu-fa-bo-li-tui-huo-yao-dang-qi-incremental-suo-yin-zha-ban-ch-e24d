@@ -70,6 +70,40 @@ class CyclicStageDependencyError(KilnIndexError):
         self.cycle_path = cycle_path
 
 
+class CredentialIssuanceRaceError(KilnIndexError):
+    """Credential commit revalidation failed because the pinned version or fence moved."""
+
+    def __init__(self, reason: str, message: str, detail: Optional[Dict[str, Any]] = None) -> None:
+        super().__init__(
+            error_code="ERR_CREDENTIAL_ISSUANCE_RACE",
+            message=message,
+            http_status=409,
+        )
+        self.reason = reason
+        self.detail: Dict[str, Any] = detail or {}
+
+
+class CredentialNotFoundError(KilnIndexError):
+    def __init__(self, kiln_id: str, selector: str) -> None:
+        super().__init__(
+            error_code="ERR_CREDENTIAL_NOT_FOUND",
+            message=f"Candidate credential not found for kiln={kiln_id}, selector={selector}",
+            http_status=404,
+        )
+
+
+class QueryOrderConflictError(KilnIndexError):
+    def __init__(self, kiln_id: str, query_order_id: str) -> None:
+        super().__init__(
+            error_code="ERR_QUERY_ORDER_CONFLICT",
+            message=(
+                f"Query order {query_order_id} for kiln={kiln_id} was already issued "
+                "with a different search payload; retries must reuse the original query"
+            ),
+            http_status=409,
+        )
+
+
 def compute_config_hash(payload: Any) -> str:
     """Compute canonical SHA-256 hex digest (first 16 chars) for config/policy objects."""
     serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -290,6 +324,45 @@ class LehrWalStore:
                     summary_json TEXT NOT NULL,
                     created_at_utc TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS candidate_credentials (
+                    credential_id TEXT PRIMARY KEY,
+                    kiln_id TEXT NOT NULL,
+                    query_order_id TEXT NOT NULL,
+                    epoch_id TEXT NOT NULL,
+                    epoch_version INTEGER NOT NULL,
+                    config_hash TEXT NOT NULL,
+                    snapshot_digest TEXT NOT NULL,
+                    query_digest TEXT NOT NULL,
+                    strict_band_only INTEGER NOT NULL DEFAULT 0,
+                    query_json TEXT NOT NULL,
+                    seek_status TEXT NOT NULL,
+                    candidate_count INTEGER NOT NULL,
+                    candidates_json TEXT NOT NULL,
+                    candidate_digest TEXT NOT NULL,
+                    issuance_guard_json TEXT NOT NULL,
+                    issued_at_utc TEXT NOT NULL,
+                    UNIQUE (kiln_id, query_order_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_candidate_credentials_kiln_issued
+                    ON candidate_credentials(kiln_id, issued_at_utc);
+                CREATE TABLE IF NOT EXISTS credential_adjudications (
+                    adjudication_id TEXT PRIMARY KEY,
+                    credential_id TEXT NOT NULL,
+                    kiln_id TEXT NOT NULL,
+                    query_order_id TEXT NOT NULL,
+                    verdict TEXT NOT NULL,
+                    reuse_scope TEXT NOT NULL,
+                    rule_codes_json TEXT NOT NULL,
+                    basis_json TEXT NOT NULL,
+                    current_epoch_id TEXT NOT NULL,
+                    current_epoch_version INTEGER NOT NULL,
+                    current_config_hash TEXT NOT NULL,
+                    created_at_utc TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_credential_adjudications_cred
+                    ON credential_adjudications(credential_id, created_at_utc);
+                CREATE INDEX IF NOT EXISTS idx_credential_adjudications_kiln
+                    ON credential_adjudications(kiln_id, created_at_utc);
                 """
             )
 
@@ -586,4 +659,221 @@ class LehrWalStore:
                 "SELECT * FROM lehr_epoch_history WHERE kiln_id = ? ORDER BY id ASC",
                 (kiln_id,),
             ).fetchall()
+            return [dict(r) for r in rows]
+
+    def insert_candidate_credential_if_absent(
+        self, credential: Dict[str, Any]
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Atomically persist a frozen credential after commit-time revalidation.
+
+        Inside one ``BEGIN IMMEDIATE`` transaction the method:
+        1. enforces idempotency on ``(kiln_id, query_order_id)`` (same order retry returns the
+           stored credential instead of inserting a duplicate);
+        2. verifies the pinned schedule version ``(epoch_id, epoch_version, config_hash)`` is
+           still the active pointer, so a switch/rollback colliding with the search can never
+           mix candidates/scores from two schedule versions;
+        3. re-checks every frozen candidate against the committed tombstone fence using the
+           same ``slot_seq <= tombstone_seq`` rule as ``RevocationFence``, so an abort that
+           became effective while the search was running cannot enter the credential.
+
+        Returns ``(inserted, row)``. Raises :class:`CredentialIssuanceRaceError` when the
+        pinned version or fence moved; the caller recomputes the search on the new state and
+        retries.
+        """
+        with self.lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._conn.execute(
+                    "SELECT * FROM candidate_credentials WHERE kiln_id = ? AND query_order_id = ?",
+                    (credential["kiln_id"], credential["query_order_id"]),
+                ).fetchone()
+                if existing is not None:
+                    self._conn.execute("COMMIT")
+                    return False, dict(existing)
+
+                epoch = self._conn.execute(
+                    "SELECT active_epoch_id, epoch_version, config_hash "
+                    "FROM lehr_epochs WHERE kiln_id = ?",
+                    (credential["kiln_id"],),
+                ).fetchone()
+                if epoch is None:
+                    self._conn.execute("ROLLBACK")
+                    raise CredentialIssuanceRaceError(
+                        "EPOCH_MISSING",
+                        f"Epoch pointer missing for kiln={credential['kiln_id']} "
+                        "while committing candidate credential",
+                    )
+                if (
+                    str(epoch["active_epoch_id"]) != str(credential["epoch_id"])
+                    or int(epoch["epoch_version"]) != int(credential["epoch_version"])
+                    or str(epoch["config_hash"]) != str(credential["config_hash"])
+                ):
+                    self._conn.execute("ROLLBACK")
+                    raise CredentialIssuanceRaceError(
+                        "EPOCH_CHANGED",
+                        "Pinned schedule version moved before credential commit: "
+                        f"pinned=({credential['epoch_id']},v{credential['epoch_version']},"
+                        f"{credential['config_hash']}) current=({epoch['active_epoch_id']},"
+                        f"v{epoch['epoch_version']},{epoch['config_hash']})",
+                        {
+                            "pinned_epoch_id": credential["epoch_id"],
+                            "pinned_epoch_version": int(credential["epoch_version"]),
+                            "current_epoch_id": str(epoch["active_epoch_id"]),
+                            "current_epoch_version": int(epoch["epoch_version"]),
+                        },
+                    )
+
+                tomb_rows = self._conn.execute(
+                    "SELECT slot_id, tombstone_seq FROM shatter_tombstones WHERE kiln_id = ?",
+                    (credential["kiln_id"],),
+                ).fetchall()
+                tomb_seq_by_slot = {str(r["slot_id"]): int(r["tombstone_seq"]) for r in tomb_rows}
+                for check in credential.get("candidate_checks", []):
+                    slot_id = str(check[0])
+                    slot_seq = int(check[1])
+                    tomb_seq = tomb_seq_by_slot.get(slot_id)
+                    if tomb_seq is not None and slot_seq <= tomb_seq:
+                        self._conn.execute("ROLLBACK")
+                        raise CredentialIssuanceRaceError(
+                            "CANDIDATE_REVOKED",
+                            f"Credential candidate {slot_id} became effectively revoked before "
+                            f"commit (slot_seq={slot_seq}, tombstone_seq={tomb_seq})",
+                            {
+                                "slot_id": slot_id,
+                                "slot_seq": slot_seq,
+                                "tombstone_seq": tomb_seq,
+                            },
+                        )
+
+                self._conn.execute(
+                    """
+                    INSERT INTO candidate_credentials (
+                        credential_id, kiln_id, query_order_id, epoch_id, epoch_version,
+                        config_hash, snapshot_digest, query_digest, strict_band_only,
+                        query_json, seek_status, candidate_count, candidates_json,
+                        candidate_digest, issuance_guard_json, issued_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        credential["credential_id"],
+                        credential["kiln_id"],
+                        credential["query_order_id"],
+                        credential["epoch_id"],
+                        int(credential["epoch_version"]),
+                        credential["config_hash"],
+                        credential["snapshot_digest"],
+                        credential["query_digest"],
+                        1 if credential.get("strict_band_only") else 0,
+                        json.dumps(credential["query"], sort_keys=True, ensure_ascii=False),
+                        credential["seek_status"],
+                        int(credential["candidate_count"]),
+                        json.dumps(credential["candidates"], sort_keys=True, ensure_ascii=False),
+                        credential["candidate_digest"],
+                        json.dumps(
+                            credential.get("issuance_guard", {}),
+                            sort_keys=True,
+                            ensure_ascii=False,
+                        ),
+                        credential["issued_at_utc"],
+                    ),
+                )
+                self._conn.execute("COMMIT")
+            except CredentialIssuanceRaceError:
+                raise
+            except Exception:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            row = self._conn.execute(
+                "SELECT * FROM candidate_credentials WHERE credential_id = ?",
+                (credential["credential_id"],),
+            ).fetchone()
+            return True, dict(row) if row is not None else None
+
+    def get_candidate_credential(
+        self,
+        kiln_id: str,
+        *,
+        credential_id: Optional[str] = None,
+        query_order_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        with self.lock:
+            if credential_id:
+                row = self._conn.execute(
+                    "SELECT * FROM candidate_credentials WHERE kiln_id = ? AND credential_id = ?",
+                    (kiln_id, credential_id),
+                ).fetchone()
+            elif query_order_id:
+                row = self._conn.execute(
+                    "SELECT * FROM candidate_credentials WHERE kiln_id = ? AND query_order_id = ?",
+                    (kiln_id, query_order_id),
+                ).fetchone()
+            else:
+                return None
+            return dict(row) if row is not None else None
+
+    def list_candidate_credentials(self, kiln_id: str) -> List[Dict[str, Any]]:
+        with self.lock:
+            rows = self._conn.execute(
+                "SELECT * FROM candidate_credentials WHERE kiln_id = ? "
+                "ORDER BY issued_at_utc ASC, credential_id ASC",
+                (kiln_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def save_credential_adjudication(self, adjudication: Dict[str, Any]) -> None:
+        with self.lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO credential_adjudications (
+                        adjudication_id, credential_id, kiln_id, query_order_id, verdict,
+                        reuse_scope, rule_codes_json, basis_json, current_epoch_id,
+                        current_epoch_version, current_config_hash, created_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        adjudication["adjudication_id"],
+                        adjudication["credential_id"],
+                        adjudication["kiln_id"],
+                        adjudication["query_order_id"],
+                        adjudication["verdict"],
+                        adjudication["reuse_scope"],
+                        json.dumps(adjudication["rule_codes"], sort_keys=True, ensure_ascii=False),
+                        json.dumps(adjudication["basis"], sort_keys=True, ensure_ascii=False),
+                        adjudication["current_epoch_id"],
+                        int(adjudication["current_epoch_version"]),
+                        adjudication["current_config_hash"],
+                        adjudication["created_at_utc"],
+                    ),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+
+    def list_credential_adjudications(
+        self,
+        kiln_id: str,
+        credential_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        with self.lock:
+            if credential_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM credential_adjudications WHERE kiln_id = ? AND credential_id = ? "
+                    "ORDER BY created_at_utc ASC, adjudication_id ASC",
+                    (kiln_id, credential_id),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM credential_adjudications WHERE kiln_id = ? "
+                    "ORDER BY created_at_utc ASC, adjudication_id ASC",
+                    (kiln_id,),
+                ).fetchall()
             return [dict(r) for r in rows]

@@ -11,6 +11,8 @@ from typing import Any, Dict
 class VoucherType(str, Enum):
     EPOCH_VIEW = "EPOCH_VIEW"
     SHATTER_ROLLBACK = "SHATTER_ROLLBACK"
+    CANDIDATE_CREDENTIAL = "CANDIDATE_CREDENTIAL"
+    CREDENTIAL_ADJUDICATION = "CREDENTIAL_ADJUDICATION"
 
 
 @dataclass(frozen=True)

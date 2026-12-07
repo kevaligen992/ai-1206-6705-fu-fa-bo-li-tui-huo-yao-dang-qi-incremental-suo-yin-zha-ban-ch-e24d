@@ -42,7 +42,24 @@ def run_demo_workflow(
                     "operator_id": "OP_DEMO_LEAD",
                 },
             )
-            _, search_res = app.dispatch("POST", "/api/lehr/search", sched["search_query"])
+            _, search_res = app.dispatch(
+                "POST",
+                "/api/lehr/search",
+                {
+                    **sched["search_query"],
+                    "query_order_id": "QO-DEMO-SHIFT-A-20261206-B-001",
+                    "operator_id": "OP_DEMO_SCHEDULER",
+                },
+            )
+            _, credential_adj_res = app.dispatch(
+                "POST",
+                "/api/lehr/credential/adjudicate",
+                {
+                    "kiln_id": kiln_id,
+                    "query_order_id": "QO-DEMO-SHIFT-A-20261206-B-001",
+                    "operator_id": "OP_DEMO_SYSTEM",
+                },
+            )
             _, journal_res = app.dispatch("GET", f"/api/lehr/journal?kiln_id={kiln_id}&export=true")
             dag_report = app.epoch_ctl.validate_pipeline_dag()
             return {
@@ -52,6 +69,7 @@ def run_demo_workflow(
                 "ingest": ingest_res,
                 "switch": switch_res,
                 "search": search_res,
+                "credential_adjudication": credential_adj_res,
                 "journal": journal_res,
             }
         finally:
@@ -165,7 +183,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub.add_parser("demo", help="Run normal float-glass ribbon indexing and search demo")
     sub.add_parser("degraded", help="Run degraded shatter-abort, OOD, empty-pool, and stale-lock diagnostics")
 
-    for cmd in ("ingest", "abort", "switch", "rollback", "search"):
+    for cmd in ("ingest", "abort", "switch", "rollback", "search", "credential"):
         p = sub.add_parser(cmd, help=f"Execute {cmd} operation against SQLite WAL store")
         p.add_argument("--input-file", help="Path to JSON payload file")
         p.add_argument("--json", dest="inline_json", help="Inline JSON payload string")
@@ -186,6 +204,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "switch": ("POST", "/api/lehr/epoch/switch"),
         "rollback": ("POST", "/api/lehr/epoch/rollback"),
         "search": ("POST", "/api/lehr/search"),
+        "credential": ("POST", "/api/lehr/credential"),
     }
     method, path = route_map[args.command]
     payload = _load_payload_arg(args.input_file, args.inline_json)
